@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>E2EE 加密聊天室</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.2/socket.io.min.js"></script>
+    <style>
+        body { font-family: sans-serif; max-width: 650px; margin: 20px auto; padding: 0 15px; }
+        .row { margin-bottom: 10px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+        #chatBox { height: 350px; overflow-y: auto; border: 1px solid #ccc; padding: 10px; margin: 15px 0; border-radius: 5px; background: #fafafa; }
+        .msg { margin-bottom: 10px; padding: 8px; background: #fff; border: 1px solid #eee; border-radius: 4px; }
+        .sys { color: #0066cc; font-size: 13px; margin-bottom: 8px; }
+        .cipher { font-size: 11px; color: #999; word-break: break-all; margin-top: 4px; }
+        .timer { font-size: 12px; color: #d9534f; font-weight: bold; margin-left: 8px; }
+        input[type="text"] { flex: 1; padding: 8px; min-width: 180px; }
+        select, button { padding: 8px 12px; cursor: pointer; }
+    </style>
+</head>
+<body>
+    <h2>🔒 E2EE 加密聊天室</h2>
+
+    <!-- 房間設定 -->
+    <div class="row">
+        <input type="text" id="roomInput" placeholder="輸入房間代碼 (例如: room123)">
+        <button onclick="joinRoom()">加入房間</button>
+    </div>
+
+    <!-- 密鑰設定 -->
+    <div class="row">
+        <input type="text" id="keyInput" placeholder="貼上共享密鑰，或點擊右側生成">
+        <button onclick="generateKey()">生成 256-bit 密鑰</button>
+    </div>
+
+    <!-- 聊天視窗 -->
+    <div id="chatBox"></div>
+
+    <!-- 訊息輸入與閱後即焚選項 -->
+    <div class="row">
+        <select id="ttlSelect" title="閱後即焚時間">
+            <option value="0">不自動銷毀</option>
+            <option value="5">🔥 5 秒後焚毀</option>
+            <option value="10" selected>🔥 10 秒後焚毀</option>
+            <option value="30">🔥 30 秒後焚毀</option>
+        </select>
+        <input type="text" id="msgInput" placeholder="輸入中文或 English..." onkeypress="if(event.key==='Enter') sendMsg()">
+        <button onclick="sendMsg()">加密發送</button>
+    </div>
+
+    <script>
+        const socket = io();
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder();
+        let currentRoom = "";
+
+        const bufToBase64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+        const base64ToBuf = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+
+        // 1. 加入房間
+        function joinRoom() {
+            const room = document.getElementById('roomInput').value.trim();
+            if (!room) return alert("請輸入房間代碼");
+            socket.emit('join', { old_room: currentRoom, room: room });
+            currentRoom = room;
+            document.getElementById('chatBox').innerHTML = '';
+        }
+
+        socket.on('system_msg', (data) => {
+            const box = document.getElementById('chatBox');
+            const div = document.createElement('div');
+            div.className = 'sys';
+            div.textContent = `系統：${data.msg}`;
+            box.appendChild(div);
+        });
+
+        // 2. 生成 256-bit 密鑰
+        async function generateKey() {
+            const key = await crypto.subtle.generateKey(
+                { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]
+            );
+            const rawKey = await crypto.subtle.exportKey("raw", key);
+            document.getElementById('keyInput').value = bufToBase64(rawKey);
+        }
+
+        async function importKey(b64Key) {
+            const rawKey = base64ToBuf(b64Key.trim());
+            return await crypto.subtle.importKey(
+                "raw", rawKey, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]
+            );
+        }
+
+        // 3. 加密發送（帶上房間代碼與銷毀秒數）
+        async function sendMsg() {
+            if (!currentRoom) return alert("請先輸入房間代碼並點擊「加入房間」");
+            const keyStr = document.getElementById('keyInput').value;
+            const msg = document.getElementById('msgInput').value;
+            const ttl = parseInt(document.getElementById('ttlSelect').value, 10);
+
+            if (!keyStr || !msg) return alert("請先填入密鑰與訊息");
+
+            try {
+                const cryptoKey = await importKey(keyStr);
+                const iv = crypto.getRandomValues(new Uint8Array(12));
+                const encrypted = await crypto.subtle.encrypt(
+                    { name: "AES-GCM", iv: iv }, cryptoKey, encoder.encode(msg)
+                );
+
+                socket.emit('send_ciphertext', {
+                    room: currentRoom,
+                    ciphertext: bufToBase64(encrypted),
+                    iv: bufToBase64(iv),
+                    ttl: ttl
+                });
+                document.getElementById('msgInput').value = '';
+            } catch (e) {
+                alert("加密失敗，請確認密鑰格式正確");
+            }
+        }
+
+        // 4. 接收密文、解密並啟動閱後即焚倒數
+        socket.on('receive_ciphertext', async (data) => {
+            const keyStr = document.getElementById('keyInput').value;
+            let displayText = "[無法解密：密鑰不符或未輸入密鑰]";
+
+            if (keyStr) {
+                try {
+                    const cryptoKey = await importKey(keyStr);
+                    const decrypted = await crypto.subtle.decrypt(
+                        { name: "AES-GCM", iv: base64ToBuf(data.iv) },
+                        cryptoKey,
+                        base64ToBuf(data.ciphertext)
+                    );
+                    displayText = decoder.decode(decrypted);
+                } catch (e) {}
+            }
+
+            const box = document.getElementById('chatBox');
+            const div = document.createElement('div');
+            div.className = 'msg';
+
+            const contentSpan = document.createElement('span');
+            contentSpan.textContent = displayText;
+            div.appendChild(contentSpan);
+
+            if (data.ttl > 0) {
+                let remaining = data.ttl;
+                const timerSpan = document.createElement('span');
+                timerSpan.className = 'timer';
+                timerSpan.textContent = `🔥 ${remaining}s`;
+                div.appendChild(timerSpan);
+
+                const interval = setInterval(() => {
+                    remaining--;
+                    if (remaining <= 0) {
+                        clearInterval(interval);
+                        div.remove();
+                    } else {
+                        timerSpan.textContent = `🔥 ${remaining}s`;
+                    }
+                }, 1000);
+            }
+
+            const cipherDiv = document.createElement('div');
+            cipherDiv.className = 'cipher';
+            cipherDiv.textContent = `密文: ${data.ciphertext}`;
+            div.appendChild(cipherDiv);
+
+            box.appendChild(div);
+            box.scrollTop = box.scrollHeight;
+        });
+    </script>
+</body>
+</html>
