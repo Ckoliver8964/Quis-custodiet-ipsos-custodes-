@@ -2,8 +2,8 @@ import logging
 from flask import Flask, render_template
 from flask_socketio import SocketIO, emit, join_room, leave_room
 
-app = Flask(__name__)
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
+app = Flask(__name__, template_folder='.')
+socketio = SocketIO(app, cors_allowed_origins="*")
 
 # 關閉存取日誌，不記錄 IP
 log = logging.getLogger('werkzeug')
